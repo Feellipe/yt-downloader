@@ -43,66 +43,94 @@ app.post('/download', async (req, res) => {
     const title = info.title.replace(/[^\w\s]/gi, '');
     downloadProgress[downloadId] = { status: 'downloading', progress: 0 };
 
-    if (format === 'mp4') {
-      // Try multiple format strategies with fallbacks
-      let downloadSuccess = false;
-      
-      // Strategy 1: Best video + best audio (most compatible)
-      try {
-        await ytdlp.execAsync(
-          [
-            url,
-            '-f', 'bestvideo+bestaudio/best',
-            '--merge-output-format', 'mp4',
-            '-o', outPath
-          ],
-          { onProgress: p => downloadProgress[downloadId].progress = p.percent }
-        );
-        downloadSuccess = true;
-      } catch (err) {
-        console.warn('Strategy 1 failed:', err.message);
+      if (format === 'mp4') {
+        // Try multiple format strategies with fallbacks
+        let downloadSuccess = false;
         
-        // Strategy 2: Try webm download + remux
+        // Strategy 1: Best video + best audio with 24fps conversion
         try {
-          console.warn('Fallback to WebM download + remux');
-          // download best available format (not restricted to webm)
+          // Download best video format to temporary file
+          const tempVideoPath = path.join(tmp, `${downloadId}_temp.mp4`);
           await ytdlp.execAsync(
-            [ url, '-f', 'best', '-o', webmPath ],
+            [
+              url,
+              '-f', 'bestvideo+bestaudio/best',
+              '--merge-output-format', 'mp4',
+              '-o', tempVideoPath
+            ],
             { onProgress: p => downloadProgress[downloadId].progress = p.percent * 0.4 }
           );
-          // remux to mp4
+          
+          // Convert to constant 24fps using FFmpeg
           await new Promise((resolve, reject) => {
-            ffmpeg(webmPath)
-              .outputOptions('-c copy')
+            ffmpeg(tempVideoPath)
+              .videoFilters('fps=24')
+              .outputOptions(['-r 24', '-vsync cfr', '-c:v libx264'])
               .toFormat('mp4')
               .on('progress', prog => {
                 downloadProgress[downloadId].progress = 40 + (prog.percent||0) * 0.6;
               })
               .on('error', (err, stdout, stderr) => {
-                console.error('FFmpeg remux error:', stderr);
+                console.error('FFmpeg 24fps conversion error:', stderr);
                 reject(err);
               })
-              .on('end', resolve)
+              .on('end', () => {
+                fs.unlink(tempVideoPath, ()=>{});
+                resolve();
+              })
               .save(outPath);
           });
-          fs.unlink(webmPath, ()=>{});
+          downloadSuccess = true;
+        } catch (err) {
+          console.warn('Strategy 1 failed:', err.message);
+        
+        // Strategy 2: Try webm download + 24fps conversion
+        try {
+          console.warn('Fallback to WebM download + 24fps conversion');
+          // download best available format (not restricted to webm)
+          await ytdlp.execAsync(
+            [ url, '-f', 'best', '-o', webmPath ],
+            { onProgress: p => downloadProgress[downloadId].progress = p.percent * 0.4 }
+          );
+          // Convert to constant 24fps using FFmpeg
+          await new Promise((resolve, reject) => {
+            ffmpeg(webmPath)
+              .videoFilters('fps=24')
+              .outputOptions(['-r 24', '-vsync cfr', '-c:v libx264'])
+              .toFormat('mp4')
+              .on('progress', prog => {
+                downloadProgress[downloadId].progress = 40 + (prog.percent||0) * 0.6;
+              })
+              .on('error', (err, stdout, stderr) => {
+                console.error('FFmpeg 24fps conversion error:', stderr);
+                reject(err);
+              })
+              .on('end', () => {
+                fs.unlink(webmPath, ()=>{});
+                resolve();
+              })
+              .save(outPath);
+          });
           downloadSuccess = true;
         } catch (err2) {
           console.warn('Strategy 2 failed:', err2.message);
           
-          // Strategy 3: Try audio-only fallback (as last resort)
+          // Strategy 3: Try audio-only fallback with 24fps black video (as last resort)
           try {
-            console.warn('Fallback to audio-only download');
+            console.warn('Fallback to audio-only download with 24fps black video');
             await ytdlp.execAsync(
               [ url, '-f', 'bestaudio', '-o', webmPath ],
               { onProgress: p => downloadProgress[downloadId].progress = p.percent * 0.4 }
             );
-            // Convert to mp4 with black video
+            // Convert to mp4 with black video at constant 24fps
             await new Promise((resolve, reject) => {
               ffmpeg(webmPath)
                 .input('color=black:s=1280x720')
                 .inputOptions('-f lavfi')
+                .videoFilters('fps=24')
                 .outputOptions([
+                  '-r 24',
+                  '-vsync cfr',
                   '-c:v libx264',
                   '-c:a aac',
                   '-shortest'
@@ -115,10 +143,12 @@ app.post('/download', async (req, res) => {
                   console.error('FFmpeg audio-only error:', stderr);
                   reject(err);
                 })
-                .on('end', resolve)
+                .on('end', () => {
+                  fs.unlink(webmPath, ()=>{});
+                  resolve();
+                })
                 .save(outPath);
             });
-            fs.unlink(webmPath, ()=>{});
             downloadSuccess = true;
           } catch (err3) {
             console.error('All mp4 strategies failed:', err3.message);
